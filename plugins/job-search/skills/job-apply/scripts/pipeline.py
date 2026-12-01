@@ -4,6 +4,8 @@
   pipeline.py <ключ очереди>            один элемент queue.tsv (worker.sh зовёт это вместо монолитного claude -p)
 
 Этапы (каждый виден строкой в одном статус-сообщении Telegram, во вкладке отклика):
+  0. префильтр — без LLM: precheck по «компания + должность» (DUP / SIMILAR 1.00 / BLACKLIST) и раздел города
+                  в посте-подборке («СПб:», «Регионы:») → skipped за секунды, без разведки
   1. разведка   — исполнитель: вакансия на сайте работодателя, live/precheck, открыть форму. Итог: RECON: ok <url>
                   Своей формы нет, есть на hh — открыть форму отклика hh: RECON: hh <url>; дальше тот же конвейер,
                   перед заполнением hh.mjs sync переписывает резюме трека
@@ -350,8 +352,8 @@ def recon_hints(appdir):
     return ("\n" + "\n".join(out)) if out else ""
 
 
-def post_text(q):
-    """Текст поста канала из базы дайджеста — t.me из браузера часто не грузится, а текст у нас уже есть."""
+def post_plain(q):
+    """Полный текст поста канала из базы дайджеста (ссылки как «текст (url)»), "" если нет."""
     try:
         sys.path.insert(0, str(SKILL.parent / "job-digest" / "scripts"))
         import digest as D
@@ -363,11 +365,77 @@ def post_text(q):
             return ""
         t = re.sub(r'<a [^>]*href="([^"]+)"[^>]*>(.*?)</a>', r"\2 (\1)", row[0], flags=re.S)
         t = H.unescape(re.sub(r"<br\s*/?>|</p>", "\n", t))
-        t = re.sub(r"<[^>]+>", "", t).strip()[:3000]
-        return f"Текст поста (из базы дайджеста; t.me не открывай — всё нужное здесь):\n---\n{t}\n---"
+        return re.sub(r"<[^>]+>", "", t).strip()
     except Exception as e:
         print(f"WARN: текст поста: {e}", file=sys.stderr)
         return ""
+
+
+def post_text(q):
+    """Текст поста канала из базы дайджеста — t.me из браузера часто не грузится, а текст у нас уже есть."""
+    t = post_plain(q)[:3000]
+    return f"Текст поста (из базы дайджеста; t.me не открывай — всё нужное здесь):\n---\n{t}\n---" if t else ""
+
+
+# Префильтр до разведки (без LLM): очевидные дубли и чужой город отсекаются за секунды, а не за минуты разведки.
+MOSCOW = re.compile(r"москв|мск|moscow|удал[её]н|remote|онлайн|online|вся росси|любой город", re.I)
+OTHER_CITY = re.compile(
+    r"спб|санкт|петербург|питер|минск|беларус|казахстан|алмат|астан|ташкент|псков|казан|новосиб|екатеринб|"
+    r"нижн\w* новгород|самар|ростов|краснодар|воронеж|пермь|уф[аы]|томск|омск|челябин|тюмен|калининград|"
+    r"ярослав|тул[аы]\b|сочи|иннопол|регион|париж|paris|берлин|berlin|london|лондон|дубай|dubai|ереван|тбилиси", re.I)
+
+
+def split_title(title):
+    """«Должность — Компания» (hh, Changellenge) | «Должность / Компания» | «Должность в Компания» (youngjunior)."""
+    for sep in (" — ", " / "):
+        if sep in title:
+            t, c = title.rsplit(sep, 1)
+            return c.strip(), t.strip()
+    if " в " in title:
+        t, c = title.rsplit(" в ", 1)
+        return c.strip(), t.strip()
+    return "", title.strip()
+
+
+def city_section(q):
+    """Заголовок раздела поста-подборки («Москва:», «СПб:»…), под которым стоит эта вакансия."""
+    text = post_plain(q)
+    if not text:
+        return ""
+    href = re.sub(r"[?#].*", "", q.get("href", ""))
+    head = ""
+    for line in text.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        if not s.startswith(("-", "•", "—")) and s.endswith(":") and len(s) <= 40:
+            head = s[:-1]
+        elif (href and href in s) or (q["title"][:40] and q["title"][:40] in s):
+            return head
+    return ""
+
+
+def prefilter(q):
+    """(status, note) — пропустить без разведки; None — идти дальше. Ошибка тут никогда не пропускает вакансию."""
+    try:
+        if q.get("details", "").startswith("второй канал hh"):
+            return None
+        company, title = split_title(q["title"])
+        if company:
+            pc = sh(["node", str(HERE / "precheck.mjs"), "--company", company, "--title", title,
+                     "--url", q.get("href", "")]).stdout
+            first = pc.strip().splitlines()[0] if pc.strip() else ""
+            if first.startswith("BLACKLIST"):
+                return "skipped", f"префильтр: blacklist — {pc.strip().splitlines()[1:2] and pc.strip().splitlines()[1].strip()}"
+            hit = next((l.strip() for l in pc.splitlines() if re.search(r"\bDUP\b|SIMILAR \(1\.00\)", l)), "")
+            if hit:
+                return "skipped", f"префильтр: dup — {hit[:200]}"
+        where = " ".join(x for x in (city_section(q), q.get("details", "")) if x)
+        if where and OTHER_CITY.search(where) and not MOSCOW.search(where):
+            return "skipped", f"префильтр: город — «{where[:80]}», в профиле Москва без переезда"
+    except Exception as e:
+        print(f"WARN: префильтр: {e}", file=sys.stderr)
+    return None
 
 
 def run(key):
@@ -380,6 +448,11 @@ def run(key):
     global ST
     st = ST = Status(q["title"])
     today = time.strftime("%Y-%m-%d")
+
+    pf = prefilter(q)
+    if pf:
+        st.step("префильтр", pf[1])
+        return pf
 
     # 1. разведка (второй канал hh — без неё: вакансия уже найдена на hh, сразу форма отклика)
     st.step("разведка")
