@@ -52,6 +52,35 @@ def same_long(got, want):
     return len(g) >= 90 and w.startswith(g)
 
 
+CITY_LABEL = re.compile(r"\bгород|населенн|населённ|\bcity\b", re.I)
+CITY_NOISE = {"россия", "рф", "russia", "г", "город"}
+
+
+def same_city(label, item, want):
+    """Подсказка города дописывает страну и регион: «Москва» → «Россия, г Москва», «Москва (Москва)».
+    Только для полей города; любое другое лишнее слово («Тверская обл, д Москва») — уже другой город."""
+    if not (CITY_LABEL.search(label) and CITY_LABEL.search(item["label"])):
+        return False
+    got, w = (set(re.findall(r"[\w-]+", norm(x).replace("ё", "е"))) for x in (item["value"], want))
+    return bool(w) and w <= got and got - w <= CITY_NOISE
+
+
+def shown_choice(label, item, want):
+    """Кастомный select без value: подпись = «<поле> [<поле>] <выбранный пункт>»."""
+    if item["kind"] != "combobox" or item["value"]:
+        return False
+    got, lab = norm(item["label"]), norm(label)
+    if not lab or not got.startswith(lab + " "):
+        return False
+    while got.startswith(lab + " "):
+        got = got[len(lab) + 1:]
+    return got == norm(want)
+
+
+def squash(s):
+    return re.sub(r"\s+", "", s or "")
+
+
 def page_text():
     """Текст страницы: после загрузки многие формы (Ozon) убирают input и показывают имя файла простым текстом."""
     p = subprocess.run(["node", str(HERE / "browser.mjs"), "text", "20000"], capture_output=True, text=True)
@@ -66,9 +95,11 @@ def check(plan, items, text=None):
             want = str(f.get("value", f.get("select")))
             hit = [i for i in items if i["value"] is not None and (
                 norm(i["value"]) == norm(want) or same_long(i["value"], want) or
-                (digits(want) and len(digits(want)) >= 7 and digits(i["value"])[-10:] == digits(want)[-10:]))]
+                (digits(want) and len(digits(want)) >= 7 and digits(i["value"])[-10:] == digits(want)[-10:]) or
+                same_city(label, i, want))]
             if not hit and "select" in f:            # выбор кнопкой-переключателем: в подписи кнопки — выбранный пункт
-                hit = [i for i in items if i["kind"] in ("button", "combobox") and norm(i["label"]) == norm(want)]
+                hit = [i for i in items if i["kind"] in ("button", "combobox") and norm(i["label"]) == norm(want)
+                       or shown_choice(label, i, want)]
             if not hit:
                 problems.append(f"нет значения «{want}» ({label})")
             used.update(i["ref"] for i in hit)
@@ -80,7 +111,7 @@ def check(plan, items, text=None):
             if not hit:
                 if text is None:
                     text = page_text()
-                if name in text:                         # имя файла в тексте страницы = файл прикреплён
+                if squash(name) in squash(text):         # имя файла в тексте (вёрстка рвёт «имя» и «.pdf») = прикреплён
                     continue
                 problems.append(f"файл не загружен: {name} ({label})")
             used.update(i["ref"] for i in hit)
@@ -90,8 +121,12 @@ def check(plan, items, text=None):
             if not any("[x]" in i["rest"] for i in hit):
                 problems.append(f"не отмечено: {label}")
             used.update(i["ref"] for i in hit)
+    phones = [digits(str(f.get("value", ""))) for f in plan.get("fields", [])]
+    ru_phone = any(len(p) == 10 and p[0] == "9" or len(p) == 11 and p[:2] in ("79", "89") for p in phones)
     for i in items:                                     # лишнее: заполнено, но в плане такого нет
         if i["ref"] in used or i["kind"] in ("checkbox", "radio", "button", "link", "file"):
+            continue
+        if ru_phone and i["kind"] == "combobox" and norm(i["value"]) == "+7":     # код страны отдельным списком
             continue
         if i["value"]:                                  # предзаполненное сайтом тоже сюда: планировщик должен его учесть
             problems.append(f"лишнее значение не из плана: {i['ref']} {i['kind']} «{i['value'][:60]}»")
