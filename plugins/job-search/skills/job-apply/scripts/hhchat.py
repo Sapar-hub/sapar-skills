@@ -99,6 +99,8 @@ def main():
     rows = S.fetch_sheet()
     if rows is None:
         sys.exit("ERR: sheet.py не настроен")
+    # браузер гаснет после простоя (browser.mjs reap) — поднимаем сами; уже запущенный не трогается
+    subprocess.run(["node", str(HERE / "browser.mjs"), "start", "--offscreen"], cwd=HERE, capture_output=True, timeout=120)
     today, done, summary = date.today(), chatted(), []
     # открытые строки «Ожидание ответа» со ссылкой hh и достаточно старым откликом
     cand, recent = [], touched_rows(today)

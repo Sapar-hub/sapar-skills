@@ -17,8 +17,8 @@ MAIL_ONCALENDAR=${MAIL_ONCALENDAR:-'*-*-* 08,20:17:00'}   # подстрахов
 FOLLOWUP_ONCALENDAR=${FOLLOWUP_ONCALENDAR:-'*-*-* 13:37:00'}
 
 if [ "${1:-}" = uninstall ]; then
-  systemctl --user disable --now job-apply-xvfb.service job-apply-worker.timer job-apply-topics.timer job-apply-hhstatus.timer job-apply-mailstatus.timer job-apply-followup.timer job-apply-mailwatch.service 2>/dev/null || true
-  rm -f "$UNIT_DIR"/job-apply-xvfb.service "$UNIT_DIR"/job-apply-worker.{service,timer} "$UNIT_DIR"/job-apply-topics.{service,timer} "$UNIT_DIR"/job-apply-hhstatus.{service,timer} "$UNIT_DIR"/job-apply-mailstatus.{service,timer} "$UNIT_DIR"/job-apply-followup.{service,timer} "$UNIT_DIR"/job-apply-mailwatch.service
+  systemctl --user disable --now job-apply-xvfb.service job-apply-worker.timer job-apply-topics.timer job-apply-hhstatus.timer job-apply-mailstatus.timer job-apply-followup.timer job-apply-reap.timer job-apply-mailwatch.service 2>/dev/null || true
+  rm -f "$UNIT_DIR"/job-apply-xvfb.service "$UNIT_DIR"/job-apply-worker.{service,timer} "$UNIT_DIR"/job-apply-topics.{service,timer} "$UNIT_DIR"/job-apply-hhstatus.{service,timer} "$UNIT_DIR"/job-apply-mailstatus.{service,timer} "$UNIT_DIR"/job-apply-followup.{service,timer} "$UNIT_DIR"/job-apply-reap.{service,timer} "$UNIT_DIR"/job-apply-mailwatch.service
   systemctl --user daemon-reload
   echo "OK: удалено"; exit 0
 fi
@@ -182,6 +182,29 @@ Persistent=true
 [Install]
 WantedBy=timers.target
 EOF
+# браузер простаивает → погасить (browser.mjs reap; JOB_APPLY_IDLE_MIN, JOB_APPLY_PAUSED_H — в worker.env)
+cat > "$UNIT_DIR/job-apply-reap.service" <<EOF
+[Unit]
+Description=job-apply: stop the idle offscreen browser
+
+[Service]
+Type=oneshot
+EnvironmentFile=-$ENVF
+Environment=PATH=$HOME/.local/bin:/usr/local/bin:/usr/bin
+ExecStart=/usr/bin/env node $HERE/browser.mjs reap
+TimeoutStartSec=1min
+EOF
+cat > "$UNIT_DIR/job-apply-reap.timer" <<EOF
+[Unit]
+Description=job-apply: check for an idle browser every 15 min
+
+[Timer]
+OnActiveSec=15min
+OnUnitInactiveSec=15min
+
+[Install]
+WantedBy=timers.target
+EOF
 TG=$(command -v tg || { [ -x "$HOME/.local/bin/tg" ] && echo "$HOME/.local/bin/tg"; } || true)
 if [ -n "$TG" ]; then
   PY=$(command -v python3)
@@ -193,5 +216,5 @@ if [ -n "$TG" ]; then
   "$TG" action add cv -- "$PY" -I "$HERE/board.py" cv {arg} >/dev/null          # deep link «резюме» в /tracker
 fi
 systemctl --user daemon-reload
-systemctl --user enable --now job-apply-xvfb.service job-apply-worker.timer job-apply-topics.timer job-apply-hhstatus.timer job-apply-mailstatus.timer job-apply-followup.timer job-apply-mailwatch.service >/dev/null
+systemctl --user enable --now job-apply-xvfb.service job-apply-worker.timer job-apply-topics.timer job-apply-hhstatus.timer job-apply-mailstatus.timer job-apply-followup.timer job-apply-reap.timer job-apply-mailwatch.service >/dev/null
 echo "OK: job-apply-worker.service + timer ($ONCALENDAR), job-apply-topics.timer ($TOPICS_ONCALENDAR), job-apply-hhstatus.timer ($HH_ONCALENDAR), job-apply-mailstatus.timer ($MAIL_ONCALENDAR), job-apply-mailwatch.service (IMAP IDLE)${TG:+, команды /queue /tracker /contacts /cleanup}"

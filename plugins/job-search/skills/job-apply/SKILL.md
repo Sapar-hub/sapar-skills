@@ -9,6 +9,9 @@ description: Use this skill when the user wants to apply to a vacancy or interns
 `127.0.0.1:9333`, profile in `~/.local/share/job-apply/profile`). Each call
 connects, does one thing and disconnects. The browser keeps running, so logins
 and a half-filled form survive between calls. Run `npm i` in `scripts/` once.
+An invisible browser (`--offscreen`/`--headless`) is stopped after 60 idle minutes (`browser.mjs reap`,
+job-apply-reap.timer; `JOB_APPLY_IDLE_MIN`), so call `start` before the first command. Logins stay in the profile.
+A live run, a connected CDP client, a visible window or a run's paused form under 24 h old keeps it alive.
 
 ```bash
 B="node scripts/browser.mjs"

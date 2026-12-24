@@ -19,12 +19,13 @@
 //   browser.mjs tabs | tab <n>      вкладки / переключиться
 //   browser.mjs shot [file.png]     скриншот (по умолчанию $JOB_APPLY_HOME/shot.png, в прогоне shot-<прогон>.png)
 //   browser.mjs droptab             закрыть вкладку прогона (worker.sh в конце отклика)
+//   browser.mjs reap [--dry]        погасить браузер, если он простаивает (таймер job-apply-reap)
 //   browser.mjs back | wait <ms>
 import { chromium } from 'playwright';
-import { claimBrowser, needToken, useToken, IS_SUBMIT_JS, ENTER_SUBMITS_JS, SUBMIT_RE } from './lock.mjs';
+import { claimBrowser, touchBrowser, liveRuns, needToken, useToken, IS_SUBMIT_JS, ENTER_SUBMITS_JS, SUBMIT_RE } from './lock.mjs';
 import { closeHungTabs } from './cdp-health.mjs';
 import { spawn } from 'node:child_process';
-import { mkdirSync, readFileSync, writeFileSync, existsSync, openSync, readdirSync, rmSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync, existsSync, openSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 
@@ -106,9 +107,13 @@ async function targetId(ctx, page) {
   try { return (await s.send('Target.getTargetInfo')).targetInfo.targetId; } finally { await s.detach().catch(() => {}); }
 }
 
+const runTabs = () => (existsSync(RUN_TAB) ? readFileSync(RUN_TAB, 'utf8').split('\n').filter(Boolean) : []);
+
 async function rememberTab(ctx, page) {
   mkdirSync(join(HOME, 'tabs'), { recursive: true });
-  writeFileSync(RUN_TAB, await targetId(ctx, page));
+  // первая строка — текущая вкладка, дальше прежние: после попапа (target=_blank) старая тоже наша, droptab закроет все
+  const id = await targetId(ctx, page);
+  writeFileSync(RUN_TAB, [id, ...runTabs().filter((x) => x !== id)].join('\n'));
 }
 
 async function connect() {
@@ -121,7 +126,7 @@ async function connect() {
   if (!pages.length) pages.push(await ctx.newPage());
   let page;
   if (RUN) {
-    const want = existsSync(RUN_TAB) ? readFileSync(RUN_TAB, 'utf8').trim() : '';
+    const want = runTabs()[0] || '';
     for (const p of pages) if (want && await targetId(ctx, p).catch(() => '') === want) { page = p; break; }
     if (!page) {
       // прогон, начатый до вкладок по прогонам, держит браузер (browser.owner) — его форма в «текущей» вкладке
@@ -300,8 +305,63 @@ async function retry(fn, page) {
   }
 }
 
+// главный процесс браузера этого профиля и порта -> его argv | null
+function mainArgv() {
+  const prof = `--user-data-dir=${join(HOME, 'profile')}`, port = `--remote-debugging-port=${PORT}`;
+  for (const pid of readdirSync('/proc').filter((d) => /^\d+$/.test(d))) {
+    let argv;
+    try { argv = readFileSync(`/proc/${pid}/cmdline`, 'utf8').split(/[\0 ]/); } catch { continue; }
+    if (argv.includes(prof) && argv.includes(port) && !argv.some((a) => a.startsWith('--type='))) return argv;
+  }
+  return null;
+}
+
+// кто-то подключён к CDP прямо сейчас (в т.ч. скрипт мимо browser.mjs): ESTABLISHED на нашем порту
+function cdpBusy() {
+  const port = `:${PORT.toString(16).toUpperCase().padStart(4, '0')}`;
+  return readFileSync('/proc/net/tcp', 'utf8').split('\n').slice(1).map((l) => l.trim().split(/\s+/))
+    .some((f) => f[1]?.endsWith(port) && f[3] === '01');
+}
+
 const cmds = {
+  // Браузер не вечный: простоял JOB_APPLY_IDLE_MIN (60) минут — гасим вместе с забытыми вкладками, следующий start поднимет.
+  // Логины в профиле остаются. Не трогаем: видимое окно (в нём может работать человек), идущий прогон, подключённый
+  // клиент CDP и форму прогона на паузе моложе JOB_APPLY_PAUSED_H (24) часов.
+  async reap(args) {
+    const keep = (why) => console.log(`KEEP: ${why}`);
+    const argv = mainArgv();
+    if (!argv) return keep('браузер не запущен');
+    if (!argv.includes('--ozone-platform=x11') && !argv.some((a) => a.startsWith('--headless'))) return keep('видимое окно');
+    if (cdpBusy()) return keep('к CDP подключён клиент');
+    const runs = liveRuns(HOME);
+    if (runs.length) return keep(`идёт прогон ${runs.join(', ')}`);
+    const used = join(HOME, 'browser.used');
+    if (!existsSync(used)) { touchBrowser(HOME); return keep('нет отметки об использовании — считаю простой с этого момента'); }
+    const idle = (Date.now() - statSync(used).mtimeMs) / 60_000, max = Number(process.env.JOB_APPLY_IDLE_MIN || 60);
+    if (idle < max) return keep(`простой ${Math.floor(idle)} мин из ${max}`);
+    let targets, ws;
+    try {
+      const get = async (p) => (await fetch(`${CDP}${p}`, { signal: AbortSignal.timeout(5000) })).json();
+      targets = (await get('/json/list')).filter((t) => t.type === 'page');
+      ws = (await get('/json/version')).webSocketDebuggerUrl;
+    } catch { return keep('CDP не отвечает — зависший браузер лечит start'); }
+    const live = new Set(targets.map((t) => t.id)), dir = join(HOME, 'tabs'), hours = Number(process.env.JOB_APPLY_PAUSED_H || 24);
+    const files = existsSync(dir) ? readdirSync(dir) : [];
+    const held = files.filter((f) => Date.now() - statSync(join(dir, f)).mtimeMs < hours * 3600_000
+      && readFileSync(join(dir, f), 'utf8').split('\n').some((id) => live.has(id)));
+    if (held.length) return keep(`форма на паузе: ${held.join(', ')}`);
+    if (args.includes('--dry')) return console.log(`DRY: погасил бы (простой ${Math.floor(idle)} мин):\n` + targets.map((t) => `  ${t.url.slice(0, 100)}`).join('\n'));
+    const sock = new WebSocket(ws);
+    sock.onopen = () => sock.send(JSON.stringify({ id: 1, method: 'Browser.close' }));
+    sock.onerror = () => {};
+    for (let i = 0; i < 60 && mainArgv(); i++) await new Promise((r) => setTimeout(r, 250));
+    if (mainArgv()) die('браузер не закрылся за 15 с');
+    for (const f of files) rmSync(join(dir, f), { force: true });     // targetId умерли вместе с браузером
+    rmSync(TAB_FILE, { force: true });
+    console.log(`OK: погашен после ${Math.floor(idle)} мин простоя, вкладок было ${targets.length}`);
+  },
   async start(args) {
+    touchBrowser(HOME);
     mkdirSync(join(HOME, 'profile'), { recursive: true });
     if (await cdpAlive()) { await closeHungTabs(PORT); return console.log('OK: уже запущен'); }
     // порт не отвечает, а процесс жив (Xvfb умер под окном → Chromium висит): без этого connect ждал бесконечно
@@ -534,8 +594,10 @@ const cmds = {
   },
   async back(_, { page }) { await page.goBack(); await settle(page); console.log(`OK: ${page.url()}`); },
   async wait([ms], { page }) { await page.waitForTimeout(Number(ms) || 1000); console.log('OK'); },
-  async droptab(_, { page }) {                     // конец прогона: закрыть его вкладку
+  async droptab(_, { ctx, pages, page }) {         // конец прогона: закрыть все его вкладки
     if (!RUN) die('droptab — только в прогоне (JOB_APPLY_RUN)');
+    const ids = runTabs();
+    for (const p of pages) if (p !== page && ids.includes(await targetId(ctx, p).catch(() => ''))) await p.close().catch(() => {});
     await page.close().catch(() => {});
     try { (await import('node:fs')).unlinkSync(RUN_TAB); } catch {}
     console.log('OK: вкладка прогона закрыта');
@@ -559,7 +621,7 @@ const cmds = {
 const [cmd, ...args] = process.argv.slice(2);
 if (!cmds[cmd] || cmd.startsWith('_')) die(`команды: ${Object.keys(cmds).filter((k) => !k.startsWith('_')).join(', ')}`);
 mkdirSync(HOME, { recursive: true });
-if (cmd === 'start') await cmds.start(args);
+if (cmd === 'start' || cmd === 'reap') await cmds[cmd](args);
 else {
   const c = await connect();
   // новая вкладка, открытая кликом (target=_blank), становится текущей

@@ -4,7 +4,7 @@
 // Прогон = JOB_APPLY_RUN=<id> в окружении + файл $JOB_APPLY_HOME/runs/<id> с pid процесса, который живёт весь прогон
 // (раннер задач tg-bridge или worker.sh). Его ставит и убирает запускающий; владелец браузера — $JOB_APPLY_HOME/browser.owner.
 // Нет JOB_APPLY_RUN (ручной запуск у ноута) — лок не берём и не ждём.
-import { readFileSync, writeFileSync, existsSync, mkdirSync, openSync, closeSync, unlinkSync } from 'node:fs';
+import { readFileSync, writeFileSync, existsSync, mkdirSync, openSync, closeSync, unlinkSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 
 const WAIT_MIN = Number(process.env.JOB_APPLY_BROWSER_WAIT_MIN || 30);
@@ -20,7 +20,22 @@ function title(home, run) {
   try { return readFileSync(join(home, 'runs', run), 'utf8').split('\n')[1] || run; } catch { return run; }
 }
 
+// последнее обращение к браузеру — по нему browser.mjs reap решает, что он простаивает
+export function touchBrowser(home) {
+  try { writeFileSync(join(home, 'browser.used'), String(Date.now())); } catch {}
+}
+
+// идёт ли прогон. Прогон живёт не дольше 3 ч (TimeoutStartSec): старый файл упавшего прогона не считаем,
+// его pid мог достаться чужому процессу
+export function liveRuns(home, maxH = 6) {
+  let names = [];
+  try { names = readdirSync(join(home, 'runs')); } catch {}
+  return names.filter((n) => !n.endsWith('.failed-urls') && alive(home, n)
+    && Date.now() - statSync(join(home, 'runs', n)).mtimeMs < maxH * 3600_000);
+}
+
 export async function claimBrowser(home) {
+  touchBrowser(home);
   const me = process.env.JOB_APPLY_RUN;
   if (!me) return;
   // по умолчанию прогоны параллельны — у каждого своя вкладка (browser.mjs); эксклюзив — JOB_APPLY_PARALLEL=0
